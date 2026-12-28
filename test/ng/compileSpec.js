@@ -4175,7 +4175,7 @@ describe('$compile', function() {
       beforeEach(function() {
         module(function() {
           // Create directives that capture the `attr` object
-          ['input', 'a', 'img'].forEach(function(tag) {
+          ['input', 'a', 'img', 'source'].forEach(function(tag) {
             directive(tag, valueFn({
               restrict: 'ECA',
               link: function(scope, element, attr) {
@@ -4290,6 +4290,21 @@ describe('$compile', function() {
       it('should not accept trusted values for img[srcset]', inject(function($compile, $rootScope, $sce) {
         var trusted = $sce.trustAsMediaUrl('trustme:foo()');
         element = $compile('<img></img>')($rootScope);
+        expect(function() {
+          $rootScope.attr.$set('srcset', trusted);
+        }).toThrowMinErr('$compile', 'srcset', 'Can\'t pass trusted values to `$set(\'srcset\', value)`: "trustme:foo()"');
+      }));
+
+      it('should automatically sanitize source[srcset]', inject(function($compile, $rootScope) {
+        element = $compile('<source></source>')($rootScope);
+        $rootScope.attr.$set('srcset', 'evil:foo()');
+        expect(element.attr('srcset')).toEqual('unsafe:evil:foo()');
+        expect($rootScope.attr.srcset).toEqual('unsafe:evil:foo()');
+      }));
+
+      it('should not accept trusted values for source[srcset]', inject(function($compile, $rootScope, $sce) {
+        var trusted = $sce.trustAsMediaUrl('trustme:foo()');
+        element = $compile('<source></source>')($rootScope);
         expect(function() {
           $rootScope.attr.$set('srcset', trusted);
         }).toThrowMinErr('$compile', 'srcset', 'Can\'t pass trusted values to `$set(\'srcset\', value)`: "trustme:foo()"');
@@ -11627,6 +11642,57 @@ describe('$compile', function() {
           'unsafe:javascript:doEvilStuff() 2x,http://example.com/image.png,unsafe:javascript:doEvilStuff()');
       expect(duration).toBeLessThan(1000);
     }));
+  });
+
+  describe('source[srcset] sanitization', function() {
+    it('should NOT require trusted values for whitelisted values', inject(function($rootScope, $compile) {
+      element = $compile('<source srcset="{{testUrl}}"></source>')($rootScope);
+      $rootScope.testUrl = 'http://example.com/image.png'; // `http` is whitelisted
+      $rootScope.$digest();
+      expect(element.attr('srcset')).toEqual('http://example.com/image.png');
+    }));
+
+    it('should sanitize unsafe uris in interpolated srcset (CVE-2024-8372)', inject(function($rootScope, $compile) {
+      element = $compile('<source srcset="{{testUrl}}"></source>')($rootScope);
+      $rootScope.testUrl = 'javascript:doEvilStuff()';
+      $rootScope.$digest();
+      expect(element.attr('srcset')).toEqual('unsafe:javascript:doEvilStuff()');
+
+      $rootScope.testUrl = 'http://example.com/image1.png 1x, javascript:doEvilStuff() 2x';
+      $rootScope.$digest();
+      expect(element.attr('srcset')).toEqual('http://example.com/image1.png 1x,unsafe:javascript:doEvilStuff() 2x');
+    }));
+
+    it('should sanitize unsafe uris spread across multiple interpolations (CVE-2024-8372)',
+        inject(function($rootScope, $compile) {
+      element = $compile('<source srcset="java{{testUrl}}"></source>')($rootScope);
+      $rootScope.testUrl = 'script:doEvilStuff() 1x, javascript:doEvilStuff() 2x';
+      $rootScope.$digest();
+      expect(element.attr('srcset')).toEqual(
+          'unsafe:javascript:doEvilStuff() 1x,unsafe:javascript:doEvilStuff() 2x');
+    }));
+
+    it('should NOT work with trusted values', inject(function($rootScope, $compile, $sce) {
+      element = $compile('<source srcset="{{testUrl}},{{testUrl}}"></source>')($rootScope);
+      $rootScope.testUrl = $sce.trustAsUrl('javascript:something');
+      $rootScope.$digest();
+      expect(element.attr('srcset')).toEqual(
+          'unsafe:javascript:something,unsafe:javascript:something');
+    }));
+
+    it('should use $$sanitizeUri', function() {
+      var $$sanitizeUri = jasmine.createSpy('$$sanitizeUri').and.returnValue('someSanitizedUrl');
+      module(function($provide) {
+        $provide.value('$$sanitizeUri', $$sanitizeUri);
+      });
+      inject(function($compile, $rootScope) {
+        element = $compile('<source srcset="{{testUrl}}"></source>')($rootScope);
+        $rootScope.testUrl = 'someUrl';
+        $rootScope.$apply();
+        expect(element.attr('srcset')).toBe('someSanitizedUrl');
+        expect($$sanitizeUri).toHaveBeenCalledWith($rootScope.testUrl, true);
+      });
+    });
   });
 
   describe('a[href] sanitization', function() {
