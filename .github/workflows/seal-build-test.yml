@@ -1,0 +1,145 @@
+name: seal-build-test
+
+# Upstream AngularJS has no GitHub Actions CI (only .circleci/config.yml).
+# This workflow mirrors the CircleCI "build" + "unit-test" jobs and the
+# scripts/bower/publish.sh packaging flow that produced the npm tarball.
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Jasmine --grep pattern; empty runs the full suite"
+        required: false
+        default: ""
+
+jobs:
+  build-test:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 50
+    env:
+      CHROMIUM_REV: "800208"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "12.16.1"
+          cache: yarn
+
+      - name: Tag release (version-info.js needs an annotated tag with codename)
+        run: |
+          git config user.email "ci@example.com"
+          git config user.name "ci"
+          git tag -f -a v1.8.0 -m "chore(release): v1.8.0 codename(nested-vaccination)"
+          node --version
+          npm --version
+
+      - name: Install dependencies
+        run: |
+          npm i -g grunt-cli@1.4.3
+          yarn install --frozen-lockfile --non-interactive
+
+      - name: Build (grunt package)
+        run: yarn grunt package
+
+      - name: Cache Chromium 86 snapshot
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/chrome-linux
+          key: chromium-linux-x64-${{ env.CHROMIUM_REV }}
+
+      - name: Install Chromium 86 and start Xvfb
+        run: |
+          set -e
+          if [ ! -x "$RUNNER_TEMP/chrome-linux/chrome" ]; then
+            curl -fsSL -o "$RUNNER_TEMP/chrome-linux.zip" \
+              "https://storage.googleapis.com/chromium-browser-snapshots/Linux_x64/${CHROMIUM_REV}/chrome-linux.zip"
+            unzip -q "$RUNNER_TEMP/chrome-linux.zip" -d "$RUNNER_TEMP"
+          fi
+          cat > "$RUNNER_TEMP/chrome-wrapper" <<EOF
+          #!/bin/sh
+          exec "$RUNNER_TEMP/chrome-linux/chrome" --no-sandbox "\$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/chrome-wrapper"
+          "$RUNNER_TEMP/chrome-wrapper" --version
+          echo "CHROME_BIN=$RUNNER_TEMP/chrome-wrapper" >> "$GITHUB_ENV"
+          echo "DISPLAY=:99" >> "$GITHUB_ENV"
+          (Xvfb :99 -screen 0 1280x1024x24 >/dev/null 2>&1 &)
+          sleep 3
+
+      - name: Unit tests (filtered)
+        if: ${{ inputs.test-filter != '' }}
+        env:
+          SEAL_TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          cat > karma-seal-filter.conf.js <<'EOF'
+          'use strict';
+          var base = require('./karma-jqlite.conf.js');
+          module.exports = function(config) {
+            base(config);
+            config.set({client: {args: ['--grep', process.env.SEAL_TEST_FILTER]}});
+          };
+          EOF
+          yarn karma start karma-seal-filter.conf.js --single-run=true --browsers=Chrome --reporters=spec
+
+      - name: Promises/A+ tests
+        if: ${{ inputs.test-filter == '' }}
+        run: |
+          yarn grunt build:promises-aplus-adapter
+          ./node_modules/.bin/promises-aplus-tests tmp/promises-aplus-adapter++.js --timeout 2000 --reporter dot
+
+      - name: Unit tests - jqLite
+        if: ${{ inputs.test-filter == '' }}
+        run: yarn grunt test:jqlite --browsers=Chrome --reporters=spec
+
+      - name: Unit tests - modules
+        if: ${{ inputs.test-filter == '' }}
+        run: yarn grunt test:modules --browsers=Chrome --reporters=spec
+
+      - name: Unit tests - docs
+        if: ${{ inputs.test-filter == '' }}
+        run: yarn grunt test:docs --browsers=Chrome --reporters=spec
+
+      - name: Unit tests - jQuery (latest)
+        if: ${{ inputs.test-filter == '' }}
+        run: yarn grunt test:jquery --browsers=Chrome --reporters=spec
+
+      - name: Unit tests - jQuery 2.2
+        if: ${{ inputs.test-filter == '' }}
+        run: yarn grunt test:jquery-2.2 --browsers=Chrome --reporters=spec
+
+      - name: Unit tests - jQuery 2.1
+        if: ${{ inputs.test-filter == '' }}
+        run: yarn grunt test:jquery-2.1 --browsers=Chrome --reporters=spec
+
+      - name: Pack npm tarball (scripts/bower/publish.sh flow)
+        run: |
+          set -e
+          VERSION=$(cat build/version.txt)
+          echo "Packing angular $VERSION"
+          SKEL="$RUNNER_TEMP/bower-angular"
+          rm -rf "$SKEL"
+          # bower-angular master was at v1.7.9 when 1.8.0 was published
+          git clone --depth=1 --branch v1.7.9 https://github.com/angular/bower-angular.git "$SKEL"
+          rm -rf "$SKEL/.git"
+          rm -f "$SKEL"/angular.js "$SKEL"/angular.min.js "$SKEL"/angular.min.js.map "$SKEL"/angular-csp.css
+          cp build/angular.js build/angular.min.js build/angular.min.js.map build/angular-csp.css "$SKEL/"
+          # The skeleton's gzip is from an older build: regenerate it from this build
+          gzip -9 -n -c build/angular.min.js > "$SKEL/angular.min.js.gzip"
+          gzip -dc "$SKEL/angular.min.js.gzip" | cmp - build/angular.min.js
+          cd "$SKEL"
+          sed -i -E "s/\"version\": \"[^\"]*\"/\"version\": \"$VERSION\"/" package.json bower.json
+          grep '"version"' package.json bower.json
+          mkdir -p "$RUNNER_TEMP/dist"
+          npm pack
+          mv angular-*.tgz "$RUNNER_TEMP/dist/"
+          ls -l "$RUNNER_TEMP/dist"
+          tar tzf "$RUNNER_TEMP"/dist/*.tgz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: angular-npm-tarball
+          path: ${{ runner.temp }}/dist/*.tgz
+          if-no-files-found: error
